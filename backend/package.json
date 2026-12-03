@@ -6,7 +6,7 @@
   "main": "index.js",
   "scripts": {
     "build": "tsc",
-    "deploy": "cdk deploy --app 'node --loader ts-node/esm src/infrastructure/app.ts' --profile bsky-scientific-verifier",
+    "deploy": "cdk deploy --app 'node src/infrastructure/app.ts' --profile bsky-scientific-verifier",
     "test": "node test/test-oauth.js"
   },
   "keywords": [],

@@ -2,6 +2,7 @@ import * as cdk from 'aws-cdk-lib';
 import * as lambda from 'aws-cdk-lib/aws-lambda';
 import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
 import * as apigateway from 'aws-cdk-lib/aws-apigateway';
+import * as logs from 'aws-cdk-lib/aws-logs';
 import { Construct } from 'constructs';
 import path from 'path';
 import fs from 'fs';
@@ -18,6 +19,7 @@ export class BackendStack extends cdk.Stack {
     const stateTable = new dynamodb.Table(this, 'OAuthStateTable', {
       partitionKey: { name: 'key', type: dynamodb.AttributeType.STRING },
       timeToLiveAttribute: 'ttl',
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       removalPolicy: cdk.RemovalPolicy.DESTROY
     });
 
@@ -31,11 +33,13 @@ export class BackendStack extends cdk.Stack {
 
     const sessionTable = new dynamodb.Table(this, 'OAuthSessionTable', {
       partitionKey: { name: 'key', type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       removalPolicy: cdk.RemovalPolicy.DESTROY
     });
 
     const verificationTable = new dynamodb.Table(this, 'VerificationTable', {
       partitionKey: { name: 'orcidId', type: dynamodb.AttributeType.STRING },
+      billingMode: dynamodb.BillingMode.PAY_PER_REQUEST,
       removalPolicy: cdk.RemovalPolicy.DESTROY
     });
 
@@ -46,20 +50,33 @@ export class BackendStack extends cdk.Stack {
       projectionType: dynamodb.ProjectionType.ALL
     });
 
+    // Label handler (Python) is deployed outside this stack via package-lambda.sh
+    const labelHandler = lambda.Function.fromFunctionName(
+      this, 'LabelHandler', process.env.LABEL_LAMBDA_FUNCTION_NAME || 'bsky-scientific-verifier-label-handler'
+    );
+
     // Create Lambda function
     const oauthHandler = new lambda.Function(this, 'OAuthHandler', {
-      runtime: lambda.Runtime.NODEJS_18_X,
-      handler: 'dist/index.handler',
+      runtime: lambda.Runtime.NODEJS_22_X,
+      // ORCID callback makes several sequential ORCID/PubMed calls and /labels waits on the
+      // Python labeler, so the 3s default times out; API Gateway caps integrations at 29s anyway
+      timeout: cdk.Duration.seconds(29),
+      memorySize: 256,
+      logGroup: new logs.LogGroup(this, 'OAuthHandlerLogs', {
+        retention: logs.RetentionDays.TWO_WEEKS,
+        removalPolicy: cdk.RemovalPolicy.DESTROY
+      }),
+      // Bundling copies dist/* to the asset root, so index.js lives at the top level
+      handler: 'index.handler',
       code: lambda.Code.fromAsset(path.join(__dirname, '../lambda'), {
         bundling: {
-          image: cdk.DockerImage.fromRegistry('node:18'),
+          image: cdk.DockerImage.fromRegistry('node:22'),
           command: [
             'bash', '-c', [
               'cd /asset-input',
               'npm install',
               'npm run build',
               'cp -r dist/* /asset-output/',
-              'cp -r node_modules /asset-output/',
               'ls -la /asset-output/'
             ].join(' && ')
           ],
@@ -68,8 +85,9 @@ export class BackendStack extends cdk.Stack {
           local: {
             tryBundle(outputDir: string) {
               try {
+                // dist/index.js is an esbuild bundle; its only externals are @aws-sdk/* clients,
+                // which the Node.js Lambda runtime provides, so node_modules isn't shipped
                 const distPath = path.join(__dirname, '../lambda/dist');
-                const nodeModulesPath = path.join(__dirname, '../lambda/node_modules');
                 
                 if (!fs.existsSync(distPath)) {
                   console.error('dist directory does not exist:', distPath);
@@ -79,13 +97,6 @@ export class BackendStack extends cdk.Stack {
                 console.log('Copying dist directory contents from:', distPath);
                 console.log('To output directory:', outputDir);
                 fs.cpSync(distPath, outputDir, { recursive: true });
-                
-                if (fs.existsSync(nodeModulesPath)) {
-                  console.log('Copying node_modules from:', nodeModulesPath);
-                  fs.cpSync(nodeModulesPath, path.join(outputDir, 'node_modules'), { recursive: true });
-                } else {
-                  console.error('node_modules directory does not exist:', nodeModulesPath);
-                }
 
                 console.log('Contents of output directory:', fs.readdirSync(outputDir));
                 return true;
@@ -110,7 +121,8 @@ export class BackendStack extends cdk.Stack {
         ATP_HANDLE_RESOLVER: process.env.ATP_HANDLE_RESOLVER || 'https://bsky.social',
         ATP_PROVIDER: 'atproto',
         ORCID_PROVIDER: 'orcid',
-        VERIFICATION_TABLE: verificationTable.tableName
+        VERIFICATION_TABLE: verificationTable.tableName,
+        LABEL_LAMBDA_FUNCTION_NAME: labelHandler.functionName
       }
     });
 
@@ -118,6 +130,7 @@ export class BackendStack extends cdk.Stack {
     stateTable.grantReadWriteData(oauthHandler);
     sessionTable.grantReadWriteData(oauthHandler);
     verificationTable.grantReadWriteData(oauthHandler);
+    labelHandler.grantInvoke(oauthHandler);
 
     // Create API Gateway
     const api = new apigateway.RestApi(this, 'OAuthApi', {
@@ -129,8 +142,12 @@ export class BackendStack extends cdk.Stack {
       },
       deployOptions: {
         stageName: 'prod',
-        loggingLevel: apigateway.MethodLoggingLevel.INFO,
-        dataTraceEnabled: true
+        // dataTrace logged every full request/response body (OAuth codes, tokens) to CloudWatch
+        loggingLevel: apigateway.MethodLoggingLevel.ERROR,
+        dataTraceEnabled: false,
+        // Cap what bots/abuse can run up; real usage is a handful of requests per verification
+        throttlingRateLimit: 5,
+        throttlingBurstLimit: 10
       }
     });
 

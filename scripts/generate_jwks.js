@@ -18,7 +18,8 @@ async function generateJwks() {
 
         // Create the jwks object
         const jwks = {
-            keys: keys.map(key => key.jwk)
+            // publicJwk strips the private "d" component; jwks.json is served publicly
+            keys: keys.map(key => key.publicJwk)
         };
 
         // Ensure directory exists

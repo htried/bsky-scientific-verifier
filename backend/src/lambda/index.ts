@@ -349,29 +349,8 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
       }
     }
 
-    console.log('Received event:', {
-      path: event.path,
-      httpMethod: event.httpMethod,
-      queryStringParameters: event.queryStringParameters,
-      headers: event.headers,
-      body: event.body
-    });
-
-    console.log('Environment variables:', {
-      CLIENT_ID: CLIENT_ID ? '***' : 'not set',
-      REDIRECT_URI,
-      OAUTH_STATE_TABLE: process.env.OAUTH_STATE_TABLE,
-      OAUTH_SESSION_TABLE: process.env.OAUTH_SESSION_TABLE,
-      ORCID_CLIENT_ID: process.env.CLIENT_ID ? '***' : 'not set',
-      ORCID_CLIENT_SECRET: process.env.CLIENT_SECRET ? '***' : 'not set',
-      OAUTH_TOKEN_URL: process.env.OAUTH_TOKEN_URL || 'not set',
-      PUBLIC_URL: PUBLIC_URL,
-      API_GATEWAY_URL: API_GATEWAY_URL
-    });
-
     const { path, queryStringParameters } = event;
-    console.log('Path:', path);
-    console.log('Query parameters:', queryStringParameters);
+    console.log('Request:', event.httpMethod, path);
     
     if (path === '/oauth/client-metadata.json') {
       return {
@@ -403,7 +382,6 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
     if (path === '/oauth/authorize') {
       // Handle authorization request
       let state = generateRandomString(32);
-      console.log('Generated state:', state);
 
       const provider = queryStringParameters?.provider || ORCID_PROVIDER;
       console.log('Using provider:', provider);
@@ -462,7 +440,6 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
             publicationJournals: queryStringParameters.publicationJournals || []
           };
           state = `${state}|${queryStringParameters.orcidId}|${normalizedHandle}|${orcidData.name}|${JSON.stringify(orcidData.institutions)}|${orcidData.numPublications}|${JSON.stringify(orcidData.publicationYears)}|${JSON.stringify(orcidData.publicationTypes)}|${JSON.stringify(orcidData.publicationTitles)}|${JSON.stringify(orcidData.publicationJournals)}`;
-          console.log('Updated state with ORCID data:', state);
 
           // Verify OAuth client is properly initialized
           if (!oauthClient) {
@@ -479,7 +456,6 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
             scope: 'atproto',
             redirect_uri: `${PUBLIC_URL}/api/atproto/callback`
           });
-          console.log('Authorize URL:', url);
 
           // Add provider parameter to the URL
           const authUrl = new URL(url);
@@ -487,13 +463,6 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
           
           // Store the state in DynamoDB so we can retrieve it later
           const timestamp = Math.floor(Date.now() / 1000);
-          console.log('Storing state in DynamoDB:', {
-            key: state,
-            orcidId: queryStringParameters?.orcidId,
-            handle: queryStringParameters?.handle,
-            timestamp,
-            ttl: timestamp + 3600
-          });
           await docClient.send(new PutCommand({
             TableName: process.env.OAUTH_STATE_TABLE,
             Item: {
@@ -537,7 +506,7 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
     } else if (path === '/oauth/callback') {
       // Handle callback
       const { code, state, provider = ORCID_PROVIDER, orcidId } = queryStringParameters || {};
-      console.log('Callback parameters:', { code, state, provider, orcidId });
+      console.log('Callback provider:', provider);
       
       if (!code || !state) {
         console.error('Missing required parameters:', { code, state });
@@ -556,12 +525,6 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
         const tokenUrl = process.env.OAUTH_TOKEN_URL || 'https://orcid.org/oauth/token';
         const orcidClientId = process.env.CLIENT_ID;
         const orcidClientSecret = process.env.CLIENT_SECRET;
-        
-        console.log('ORCID credentials:', {
-          clientId: orcidClientId ? '***' : 'not set',
-          clientSecret: orcidClientSecret ? '***' : 'not set',
-          tokenUrl
-        });
         
         if (!orcidClientId || !orcidClientSecret) {
           return {
@@ -877,27 +840,15 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
 
           try {
             // Get the ORCID ID from DynamoDB using the state
-            console.log('Retrieving state from DynamoDB:', {
-              key: queryStringParameters?.state,
-              table: process.env.OAUTH_STATE_TABLE
-            });
             const stateResult = await docClient.send(new GetCommand({
               TableName: process.env.OAUTH_STATE_TABLE,
               Key: { key: queryStringParameters?.state }
             }));
             
-            console.log('State result from DynamoDB:', {
-              found: !!stateResult.Item,
-              item: stateResult.Item
-            });
-            
             // Extract ORCID ID and handle from appState
             const appState = stateResult.Item?.appState;
             if (!appState) {
-              console.error('No appState found in state:', {
-                state: queryStringParameters?.state,
-                stateItem: stateResult.Item
-              });
+              console.error('No appState found for state; found item:', !!stateResult.Item);
               throw new Error('No appState found for state');
             }
 
@@ -915,18 +866,11 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
             };
             
             if (!extractedOrcidId || !extractedHandle) {
-              console.error('No ORCID ID or handle found in appState:', {
-                appState,
-                state: queryStringParameters?.state
-              });
+              console.error('No ORCID ID or handle found in appState');
               throw new Error('No ORCID ID or handle found in appState');
             }
             
-            console.log('Found ORCID data:', { 
-              orcidId: extractedOrcidId, 
-              handle: extractedHandle,
-              orcidData 
-            });
+            console.log('Found ORCID data for handle:', extractedHandle);
             
             // Verify OAuth client is properly initialized
             if (!oauthClient) {
@@ -954,10 +898,7 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
             const did = oauthSession.sub;
             
             if (!did) {
-              console.error('Missing required session data:', {
-                did: !!did,
-                session: JSON.stringify(oauthSession, null, 2)
-              });
+              console.error('Missing DID in OAuth session');
               throw new Error('Missing required session data');
             }
 

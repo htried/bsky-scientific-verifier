@@ -17,10 +17,11 @@ for i in {1..3}; do
     echo "Generating key pair $i..."
     
     # Generate private key
-    openssl genpkey -algorithm RSA -out "private_key_$i.pem" -pkeyopt rsa_keygen_bits:2048
+    # atproto OAuth requires ES256 (P-256) client keys; RSA keys cannot sign the client assertion
+    openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "private_key_$i.pem"
     
     # Generate public key
-    openssl rsa -pubout -in "private_key_$i.pem" -out "public_key_$i.pem"
+    openssl pkey -pubout -in "private_key_$i.pem" -out "public_key_$i.pem"
     
     # Convert to single line and save to .env
     PRIVATE_KEY=$(pem_to_single_line "private_key_$i.pem")
