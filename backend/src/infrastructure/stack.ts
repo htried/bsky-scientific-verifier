@@ -257,6 +257,10 @@ export class BackendStack extends cdk.Stack {
     initiate.addMethod('GET', integration, methodOptions);
     initiate.addMethod('POST', integration, methodOptions);
 
+    // Add /verification endpoint (read-only view of a verification, gated by its secret)
+    const verification = api.root.addResource('verification');
+    verification.addMethod('GET', integration, methodOptions);
+
     // Add /labels endpoint
     const labels = api.root.addResource('labels');
     labels.addMethod('POST', integration, {

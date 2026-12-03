@@ -1,59 +1,39 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { backendUrl, readBackendError, LABEL_TOKEN_COOKIE } from '@/lib/server-api';
+
+// Every response carries per-request secrets; never prerender or cache it
+export const dynamic = 'force-dynamic';
 
 export async function POST(request: NextRequest) {
   try {
-    const { action, handle, did, labels, orcidId } = await request.json();
-    console.log(action, handle, did, labels, orcidId);
+    const { action } = await request.json();
 
-    if (!action || !handle || !did) {
-      return NextResponse.json(
-        { error: 'Missing required parameters' },
-        { status: 400 }
-      );
+    if (action !== 'add' && action !== 'update' && action !== 'delete') {
+      return NextResponse.json({ error: 'action must be add, update, or delete' }, { status: 400 });
     }
 
-    if ((action === 'delete' || action === 'update') && !orcidId) {
-      return NextResponse.json(
-        { error: 'ORCID ID is required for removing or updating labels' },
-        { status: 400 }
-      );
+    // The backend works out the DID and labels from the verification this token belongs to
+    const labelToken = request.cookies.get(LABEL_TOKEN_COOKIE)?.value;
+    if (!labelToken) {
+      return NextResponse.json({ error: 'No completed verification found; please verify again' }, { status: 401 });
     }
 
-    const apiUrl = process.env.API_URL;
-    if (!apiUrl) {
-      throw new Error('API URL not configured');
-    }
-
-    console.log({
+    const response = await fetch(`${backendUrl()}/labels`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         'Accept': 'application/json',
-        'Origin': process.env.NEXT_PUBLIC_FRONTEND_URL || 'https://bsky-scientific-verifier.vercel.app',
-        'Authorization': `Bearer ${process.env.API_TOKEN}`
+        'X-Label-Token': labelToken
       },
-      body: JSON.stringify({action, handle, did, labels, orcidId })
-    })
-
-    const response = await fetch(`${apiUrl}/labels`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'Origin': process.env.NEXT_PUBLIC_FRONTEND_URL || 'https://bsky-scientific-verifier.vercel.app',
-        'Authorization': `Bearer ${process.env.API_TOKEN}`
-      },
-      body: JSON.stringify({action, handle, did, labels, orcidId })
+      body: JSON.stringify({ action }),
+      cache: 'no-store'
     });
 
     if (!response.ok) {
-      const errorText = await response.text();
-      console.error('Failed to handle labels:', {
-        status: response.status,
-        statusText: response.statusText,
-        error: errorText
-      });
-      throw new Error(`Failed to handle labels: ${errorText}`);
+      return NextResponse.json(
+        { error: await readBackendError(response, 'Failed to handle labels') },
+        { status: response.status }
+      );
     }
 
     return NextResponse.json(await response.json());
@@ -64,4 +44,4 @@ export async function POST(request: NextRequest) {
       { status: 500 }
     );
   }
-} 
+}

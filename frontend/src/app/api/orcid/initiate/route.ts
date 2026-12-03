@@ -1,43 +1,30 @@
 import { NextResponse } from 'next/server';
+import { backendUrl, readBackendError, setSecretCookie, ORCID_STATE_COOKIE } from '@/lib/server-api';
+
+// Every response carries per-request secrets; never prerender or cache it
+export const dynamic = 'force-dynamic';
 
 export async function GET() {
-  const apiUrl = process.env.API_URL;
-  if (!apiUrl) {
-    console.error('API URL not configured');
-    return NextResponse.json({ error: 'API URL not configured' }, { status: 500 });
-  }
-
   try {
-    console.log('Making request to:', `${apiUrl}/oauth/authorize?provider=orcid`);
-    const response = await fetch(`${apiUrl}/oauth/authorize?provider=orcid`, {
+    const response = await fetch(`${backendUrl()}/oauth/authorize?provider=orcid`, {
       method: 'GET',
-      headers: {
-        'Content-Type': 'application/json',
-        'Accept': 'application/json',
-        'Origin': process.env.NEXT_PUBLIC_FRONTEND_URL || 'https://bsky-scientific-verifier.vercel.app'
-      }
+      headers: { 'Accept': 'application/json' },
+      cache: 'no-store'
     });
-    
-    console.log('Response status:', response.status);
-    
+
     if (!response.ok) {
-      const errorText = await response.text();
-      console.error('Failed to initiate ORCID authentication:', {
-        status: response.status,
-        statusText: response.statusText,
-        error: errorText
-      });
-      throw new Error(`Failed to initiate ORCID authentication: ${errorText}`);
+      throw new Error(await readBackendError(response, 'Failed to initiate ORCID authentication'));
     }
 
-    // The response should be a redirect
-    const location = response.headers.get('location');
-    if (!location) {
-      throw new Error('No redirect URL in response');
+    const { authUrl, state } = await response.json();
+    if (!authUrl || !state) {
+      throw new Error('No authorization URL in response');
     }
 
-    console.log('Redirect URL:', location);
-    return NextResponse.json({ authUrl: location });
+    // Pin the ORCID login to this browser; the callback rejects a state it didn't start
+    const res = NextResponse.json({ authUrl });
+    setSecretCookie(res, ORCID_STATE_COOKIE, state);
+    return res;
   } catch (error) {
     console.error('Failed to initiate ORCID authentication:', error);
     return NextResponse.json(
@@ -45,4 +32,4 @@ export async function GET() {
       { status: 500 }
     );
   }
-} 
+}

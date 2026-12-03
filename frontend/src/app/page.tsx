@@ -1,101 +1,32 @@
 'use client';
 
 import { useState, useEffect } from 'react';
-import { useRouter } from 'next/navigation';
 import Footer from '@/components/Footer';
 
-interface OrcidData {
-  id: string;
-  name: string;
-  institutions: string[];
-  numPublications: number;
-  publicationYears?: number[];
-  publicationTypes?: string[];
-  publicationTitles?: string[];
-  publicationJournals?: string[];
-}
-
 export default function Home() {
-  const [orcidData, setOrcidData] = useState<OrcidData | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const router = useRouter();
 
-  // Check for URL parameters on initial load
+  // Show errors passed back from the OAuth callbacks
   useEffect(() => {
-    const searchParams = new URLSearchParams(window.location.search);
-    
-    // Check for ORCID data
-    const orcidId = searchParams.get('orcidId');
-    if (orcidId) {
-      const institutionsParam = searchParams.get('institutions');
-      const institutions = institutionsParam ? JSON.parse(institutionsParam) : [];
-      
-      // Parse publication data
-      const publicationYearsParam = searchParams.get('publicationYears');
-      const publicationTypesParam = searchParams.get('publicationTypes');
-      const publicationTitlesParam = searchParams.get('publicationTitles');
-      const publicationJournalsParam = searchParams.get('publicationJournals');
-
-      const publicationYears = publicationYearsParam ? JSON.parse(publicationYearsParam) : [];
-      const publicationTypes = publicationTypesParam ? JSON.parse(publicationTypesParam) : [];
-      const publicationTitles = publicationTitlesParam ? JSON.parse(publicationTitlesParam) : [];
-      const publicationJournals = publicationJournalsParam ? JSON.parse(publicationJournalsParam) : [];
-      
-      setOrcidData({
-        id: orcidId,
-        name: searchParams.get('name') || '',
-        institutions: Array.isArray(institutions) ? institutions : [],
-        numPublications: parseInt(searchParams.get('numPublications') || '0'),
-        publicationYears,
-        publicationTypes,
-        publicationTitles,
-        publicationJournals
-      });
-
-      // If we have ORCID data, redirect to verify page with all parameters
-      const verifyParams = new URLSearchParams({
-        orcidId,
-        name: searchParams.get('name') || '',
-        institutions: JSON.stringify(institutions),
-        numPublications: searchParams.get('numPublications') || '0',
-        status: 'pending_bluesky',
-        publicationYears: JSON.stringify(publicationYears),
-        publicationTypes: JSON.stringify(publicationTypes),
-        publicationTitles: JSON.stringify(publicationTitles),
-        publicationJournals: JSON.stringify(publicationJournals)
-      });
-
-      router.push(`/verify?${verifyParams.toString()}`);
-    }
-
-    // Check for error
-    const errorMessage = searchParams.get('error');
+    const errorMessage = new URLSearchParams(window.location.search).get('error');
     if (errorMessage) {
       setError(errorMessage);
     }
-  }, [router]);
+  }, []);
 
   const handleOrcidAuth = async () => {
     try {
-      const apiUrl = process.env.NEXT_PUBLIC_API_URL;
-      if (!apiUrl) throw new Error('API URL not configured');
-      
-      // Use our API Gateway endpoint
-      const response = await fetch(`${apiUrl}/oauth/authorize?provider=orcid`, {
+      // The API route also sets a cookie tying the ORCID login to this browser
+      const response = await fetch('/api/orcid/initiate', {
         method: 'GET',
-        headers: {
-          'Accept': 'application/json',
-          'Content-Type': 'application/json'
-        }
+        headers: { 'Accept': 'application/json' }
       });
 
+      const data = await response.json().catch(() => ({}));
       if (!response.ok) {
-        const errorData = await response.json();
-        throw new Error(errorData.error || 'Failed to initiate ORCID authentication');
+        throw new Error(data.error || 'Failed to initiate ORCID authentication');
       }
 
-      // Get the authorization URL from the response
-      const data = await response.json();
       if (!data.authUrl) {
         throw new Error('No authorization URL in response');
       }
@@ -149,40 +80,12 @@ export default function Home() {
                   including your publications and institutional affiliations.
                 </p>
                 
-                {orcidData ? (
-                  <div className="bg-light p-4 rounded">
-                    <div className="mb-3">
-                      <p className="mb-1">ID: <code className="text-primary">{orcidData.id}</code></p>
-                      <p className="mb-0">Name: <span className="text-primary">{orcidData.name}</span></p>
-                    </div>
-                    
-                    {orcidData.institutions.length > 0 && (
-                      <div className="mb-3">
-                        <h3 className="h6 mb-2">Institutions:</h3>
-                        <p className="text-muted mb-0">
-                          {Array.isArray(orcidData.institutions) 
-                            ? orcidData.institutions.join(', ')
-                            : orcidData.institutions}
-                        </p>
-                      </div>
-                    )}
-                    
-                    <div className="mb-3">
-                      <p className="text-muted mb-0">Publications: <span className="text-primary">{orcidData.numPublications}</span></p>
-                    </div>
-                    
-                    <p className="text-success text-center mb-0">
-                      ✓ ORCID verification complete. Proceed to connect your Bluesky account.
-                    </p>
-                  </div>
-                ) : (
-                  <button 
-                    onClick={handleOrcidAuth} 
-                    className="btn btn-primary w-100"
-                  >
-                    Connect ORCID
-                  </button>
-                )}
+                <button 
+                  onClick={handleOrcidAuth} 
+                  className="btn btn-primary w-100"
+                >
+                  Connect ORCID
+                </button>
               </div>
             </div>
           </div>

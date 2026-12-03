@@ -10,230 +10,90 @@ interface VerificationData {
   institutions: string[];
   numPublications: number;
   status: string;
-  blueskyHandle?: string;
-  blueskyDid?: string;
+  handle?: string;
+  did?: string;
   publicationYears?: number[];
   publicationTypes?: string[];
   publicationTitles?: string[];
   publicationJournals?: string[];
+  // Label values the backend will emit, computed from the stored ORCID record
+  labels: string[];
 }
+
+const LABEL_DISPLAY: Record<string, { text: string; className: string }> = {
+  'verified-scientist': { text: 'Verified Scientist 🔬', className: 'bg-primary' },
+  'publications-gte-twofifty': { text: '250+ Publications 📚', className: 'bg-info' },
+  'publications-onehundred-twofifty': { text: '100-249 Publications 📚', className: 'bg-info' },
+  'publications-fifty-ninetynine': { text: '50-99 Publications 📚', className: 'bg-info' },
+  'publications-ten-fortynine': { text: '10-49 Publications 📚', className: 'bg-info' },
+  'publications-one-nine': { text: '1-9 Publications 📚', className: 'bg-info' },
+  'publication-years-gte-twenty': { text: '20+ Years Publishing 📅', className: 'bg-success' },
+  'publication-years-ten-nineteen': { text: '10-19 Years Publishing 📅', className: 'bg-success' },
+  'publication-years-five-nine': { text: '5-9 Years Publishing 📅', className: 'bg-success' },
+  'publication-years-zero-four': { text: '0-4 Years Publishing 📅', className: 'bg-success' }
+};
+
+const ACTION_MESSAGES = {
+  add: { success: 'Labels added successfully!', failure: 'Failed to add labels' },
+  update: { success: 'Labels updated successfully!', failure: 'Failed to update labels' },
+  delete: { success: 'Labels removed successfully!', failure: 'Failed to remove labels' }
+} as const;
 
 export default function VerifiedPage() {
   const [verificationData, setVerificationData] = useState<VerificationData | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [isSubmitting, setIsSubmitting] = useState<boolean>(false);
   const router = useRouter();
 
+  // Load the verification bound to this browser's label token (an httpOnly cookie)
   useEffect(() => {
-    const searchParams = new URLSearchParams(window.location.search);
-    
-    const orcidId = searchParams.get('orcidId');
-    const name = searchParams.get('name');
-    const institutionsParam = searchParams.get('institutions');
-    const numPublications = searchParams.get('numPublications');
-    const status = searchParams.get('status');
-    const blueskyHandle = searchParams.get('handle');
-    const blueskyDid = searchParams.get('did');
-    const publicationYearsParam = searchParams.get('publicationYears');
-    const publicationTypesParam = searchParams.get('publicationTypes');
-    const publicationTitlesParam = searchParams.get('publicationTitles');
-    const publicationJournalsParam = searchParams.get('publicationJournals');
-
-    // Log raw received data
-    console.log('Raw URL Parameters:', {
-      orcidId,
-      name,
-      institutionsParam,
-      numPublications,
-      status,
-      blueskyHandle,
-      blueskyDid,
-      publicationYearsParam,
-      publicationTypesParam,
-      publicationTitlesParam,
-      publicationJournalsParam
-    });
-
-    if (!orcidId || !name || !numPublications || !status || !blueskyHandle || !blueskyDid) {
-      setError('Missing required verification data');
-      return;
-    }
-
-    const institutions = institutionsParam ? JSON.parse(JSON.parse(institutionsParam)) : [];
-    
-    // Parse publication years - handle double-encoded JSON
-    let publicationYears: number[] = [];
-    if (publicationYearsParam) {
+    const loadVerification = async () => {
       try {
-        publicationYears = JSON.parse(JSON.parse(publicationYearsParam));
-        console.log('Parsed Publication Years:', publicationYears);
-      } catch (e) {
-        console.error('Failed to parse publication years:', e);
+        const response = await fetch('/api/verification?stage=verified', { cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || 'Failed to load verification');
+        }
+        setVerificationData(data);
+      } catch (error) {
+        setError(error instanceof Error ? error.message : 'Failed to load verification');
       }
-    }
-
-    // Parse publication types - handle double-encoded JSON
-    let publicationTypes: string[] = [];
-    if (publicationTypesParam) {
-      try {
-        publicationTypes = JSON.parse(JSON.parse(publicationTypesParam))
-          .map((type: string) => type.replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase()));
-        console.log('Parsed Publication Types:', publicationTypes);
-      } catch (e) {
-        console.error('Failed to parse publication types:', e);
-      }
-    }
-
-    // Parse publication titles - handle double-encoded JSON
-    let publicationTitles: string[] = [];
-    if (publicationTitlesParam) {
-      try {
-        publicationTitles = JSON.parse(JSON.parse(publicationTitlesParam))
-          .map((title: string) => title.trim());
-        console.log('Parsed Publication Titles:', publicationTitles);
-      } catch (e) {
-        console.error('Failed to parse publication titles:', e);
-      }
-    }
-
-    // Parse publication journals - handle double-encoded JSON
-    let publicationJournals: string[] = [];
-    if (publicationJournalsParam) {
-      try {
-        publicationJournals = JSON.parse(JSON.parse(publicationJournalsParam))
-          .map((journal: string) => journal.trim());
-        console.log('Parsed Publication Journals:', publicationJournals);
-      } catch (e) {
-        console.error('Failed to parse publication journals:', e);
-      }
-    }
-
-    const finalData = {
-      orcidId,
-      name,
-      institutions,
-      numPublications: parseInt(numPublications),
-      status: 'verified',
-      blueskyHandle,
-      blueskyDid,
-      publicationYears,
-      publicationTypes,
-      publicationTitles,
-      publicationJournals
     };
-
-    console.log('Final Parsed Data:', finalData);
-    setVerificationData(finalData);
+    loadVerification();
   }, []);
 
-  const handleAddLabels = async () => {
+  // Only the action is sent; the backend decides which DID and labels it applies to
+  const handleLabels = async (action: keyof typeof ACTION_MESSAGES) => {
     if (!verificationData) return;
-    
+
+    setIsSubmitting(true);
     try {
       const response = await fetch('/api/labels', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({
-          handle: verificationData.blueskyHandle,
-          did: verificationData.blueskyDid,
-          action: 'add',
-          labels: {
-            orcidId: verificationData.orcidId,
-            numPublications: verificationData.numPublications,
-            firstPubYear: verificationData.publicationYears ? 
-              Math.min(...verificationData.publicationYears) : undefined,
-            lastPubYear: verificationData.publicationYears ? 
-              Math.max(...verificationData.publicationYears) : undefined,
-            institutions: verificationData.institutions
-          }
-        })
+        body: JSON.stringify({ action })
       });
 
       if (!response.ok) {
-        throw new Error('Failed to add labels');
+        const data = await response.json().catch(() => ({}));
+        throw new Error(data.error || ACTION_MESSAGES[action].failure);
       }
 
       // Show success message
-      alert('Labels added successfully!');
+      alert(ACTION_MESSAGES[action].success);
     } catch (error) {
-      setError(error instanceof Error ? error.message : 'Failed to add labels');
+      setError(error instanceof Error ? error.message : ACTION_MESSAGES[action].failure);
+    } finally {
+      setIsSubmitting(false);
     }
   };
 
-  const handleRemoveLabels = async () => {
-    if (!verificationData) return;
-    // alert(alert_message);
-    
-    try {
-      const response = await fetch('/api/labels', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          handle: verificationData.blueskyHandle,
-          did: verificationData.blueskyDid,
-          action: 'delete',
-          labels: {
-            orcidId: verificationData.orcidId,
-            numPublications: verificationData.numPublications,
-            firstPubYear: verificationData.publicationYears ? 
-              Math.min(...verificationData.publicationYears) : undefined,
-            lastPubYear: verificationData.publicationYears ? 
-              Math.max(...verificationData.publicationYears) : undefined,
-            institutions: verificationData.institutions
-          }
-        })
-      });
+  const formatPublicationType = (type: string) =>
+    type.replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase());
 
-      if (!response.ok) {
-        throw new Error('Failed to remove labels');
-      }
-
-      // Show success message
-      alert('Labels removed successfully!');
-    } catch (error) {
-      setError(error instanceof Error ? error.message : 'Failed to remove labels');
-    }
-  };
-
-  const handleUpdateLabels = async () => {
-    if (!verificationData) return;
-    // alert(alert_message);
-    
-    try {
-      const response = await fetch('/api/labels', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
-          handle: verificationData.blueskyHandle,
-          did: verificationData.blueskyDid,
-          action: 'update',
-          labels: {
-            orcidId: verificationData.orcidId,
-            numPublications: verificationData.numPublications,
-            firstPubYear: verificationData.publicationYears ? 
-              Math.min(...verificationData.publicationYears) : undefined,
-            lastPubYear: verificationData.publicationYears ? 
-              Math.max(...verificationData.publicationYears) : undefined,
-            institutions: verificationData.institutions
-          }
-        })
-      });
-
-      if (!response.ok) {
-        throw new Error('Failed to update labels');
-      }
-
-      // Show success message
-      alert('Labels updated successfully!');
-    } catch (error) {
-      setError(error instanceof Error ? error.message : 'Failed to update labels');
-    }
-  };
+  const validYears = (verificationData?.publicationYears || []).map(Number).filter(year => !isNaN(year));
 
   if (error) {
     return (
@@ -321,13 +181,13 @@ export default function VerifiedPage() {
                     <div className="bg-light p-4 rounded">
                       <p className="text-muted mb-3">{verificationData.numPublications} publications found</p>
                       
-                      {verificationData.publicationYears && verificationData.publicationYears.length > 0 && (
+                      {validYears.length > 0 && (
                         <div className="mt-3">
                           <h5 className="h6 mb-2">Publication Years</h5>
                           <p className="text-muted">
-                            - Earliest published work: {Math.min(...verificationData.publicationYears.filter(year => !isNaN(year)))}
+                            - Earliest published work: {Math.min(...validYears)}
                             <br />
-                            - Latest published work: {Math.max(...verificationData.publicationYears.filter(year => !isNaN(year)))}
+                            - Latest published work: {Math.max(...validYears)}
                           </p>
                         </div>
                       )}
@@ -336,9 +196,7 @@ export default function VerifiedPage() {
                         <div className="mt-3">
                           <h5 className="h6 mb-2">Publication Types</h5>
                           <p className="text-muted">
-                            {Array.isArray(verificationData.publicationTypes) 
-                              ? verificationData.publicationTypes.join(', ')
-                              : String(verificationData.publicationTypes).replace(/[\[\]"]/g, '').split(',').map(type => type.trim().replace(/-/g, ' ').replace(/\b\w/g, l => l.toUpperCase())).join(', ')}
+                            {verificationData.publicationTypes.map(formatPublicationType).join(', ')}
                           </p>
                         </div>
                       )}
@@ -379,8 +237,8 @@ export default function VerifiedPage() {
                   <div className="card-body">
                     <h3 className="h5 mb-3">Connected Bluesky Account</h3>
                     <div className="bg-light p-4 rounded">
-                      <p className="mb-1">Handle: <code className="text-primary">{verificationData.blueskyHandle}</code></p>
-                      <p className="mb-0">DID: <code className="text-primary">{verificationData.blueskyDid}</code></p>
+                      <p className="mb-1">Handle: <code className="text-primary">{verificationData.handle}</code></p>
+                      <p className="mb-0">DID: <code className="text-primary">{verificationData.did}</code></p>
                     </div>
                   </div>
                 </div>
@@ -393,38 +251,11 @@ export default function VerifiedPage() {
                     <h3 className="h5 mb-3">Labels To Be Added To Your Bluesky Profile</h3>
                     <div className="bg-light p-4 rounded">
                       <div className="d-flex flex-wrap gap-2">
-                        {/* Verified Scientist Label */}
-                        <span className="badge bg-primary">
-                          Verified Scientist 🔬
-                        </span>
-
-                        {/* Publication Count Label */}
-                        {verificationData.numPublications > 0 && (
-                          <span className="badge bg-info">
-                            {(() => {
-                              const count = verificationData.numPublications;
-                              if (count >= 250) return "250+ Publications 📚";
-                              if (count >= 100) return "100-249 Publications 📚";
-                              if (count >= 50) return "50-99 Publications 📚";
-                              if (count >= 10) return "10-49 Publications 📚";
-                              return "1-9 Publications 📚";
-                            })()}
+                        {verificationData.labels.map(label => (
+                          <span key={label} className={`badge ${LABEL_DISPLAY[label]?.className || 'bg-secondary'}`}>
+                            {LABEL_DISPLAY[label]?.text || label}
                           </span>
-                        )}
-
-                        {/* Publication Years Label */}
-                        {verificationData.publicationYears && verificationData.publicationYears.length > 0 && (
-                          <span className="badge bg-success">
-                            {(() => {
-                              const years = verificationData.publicationYears;
-                              const range = Math.max(...years) - Math.min(...years);
-                              if (range >= 20) return "20+ Years Publishing 📅";
-                              if (range >= 10) return "10-19 Years Publishing 📅";
-                              if (range >= 5) return "5-9 Years Publishing 📅";
-                              return "0-4 Years Publishing 📅";
-                            })()}
-                          </span>
-                        )}
+                        ))}
                       </div>
                     </div>
                   </div>
@@ -436,7 +267,8 @@ export default function VerifiedPage() {
                 <div className="d-grid gap-4">
                   <div>
                     <button
-                      onClick={handleAddLabels}
+                      onClick={() => handleLabels('add')}
+                      disabled={isSubmitting}
                       className="btn btn-primary w-100"
                     >
                       Add Labels to Bluesky
@@ -448,13 +280,15 @@ export default function VerifiedPage() {
 
                   <div className="d-flex gap-3">
                     <button
-                      onClick={handleUpdateLabels}
+                      onClick={() => handleLabels('update')}
+                      disabled={isSubmitting}
                       className="btn btn-outline-primary flex-grow-1"
                     >
                       Refresh Labels
                     </button>
                     <button
-                      onClick={handleRemoveLabels}
+                      onClick={() => handleLabels('delete')}
+                      disabled={isSubmitting}
                       className="btn btn-outline-danger flex-grow-1"
                     >
                       Remove Labels

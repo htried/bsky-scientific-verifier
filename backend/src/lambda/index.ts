@@ -1,9 +1,9 @@
 import { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
 import { DynamoDBClient } from '@aws-sdk/client-dynamodb';
-import { DynamoDBDocumentClient, PutCommand, GetCommand, DeleteCommand, PutCommandInput, QueryCommand } from '@aws-sdk/lib-dynamodb';
+import { DynamoDBDocumentClient, PutCommand, GetCommand, DeleteCommand, PutCommandInput, UpdateCommand } from '@aws-sdk/lib-dynamodb';
 import { SecretsManagerClient, GetSecretValueCommand } from '@aws-sdk/client-secrets-manager';
 import { LambdaClient, InvokeCommand } from '@aws-sdk/client-lambda';
-import { NodeOAuthClient, NodeSavedState, NodeSavedSession, OAuthSession } from '@atproto/oauth-client-node';
+import { NodeOAuthClient, NodeSavedState, NodeSavedSession } from '@atproto/oauth-client-node';
 import { JoseKey } from '@atproto/jwk-jose';
 import {
   getOrcidProfile,
@@ -14,6 +14,22 @@ import {
   fetchPubmedMetadata,
   storeVerificationData
 } from './orcid-utils';
+import {
+  newSecret,
+  sha256,
+  hashesEqual,
+  saveOrcidState,
+  consumeOrcidState,
+  createVerificationId,
+  lookupVerificationId,
+  consumeVerificationIdHash,
+  getVerificationRecord,
+  newLabelToken,
+  verifyLabelToken,
+  computeLabelInputs,
+  publicSummary,
+  LabelInputs
+} from './verification-store';
 // import { getBot, getLabeler } from './module-loader';
 // import { getBot } from './module-loader';
 // import { getBot } from './module-loader.js';
@@ -156,13 +172,6 @@ async function initializeOAuthClient() {
   });
 }
 
-interface ExtendedOAuthSession extends OAuthSession {
-  accessJwt: string;
-  refreshJwt: string;
-  handle: string;
-  service: string;
-}
-
 interface OrcidTokenResponse {
   access_token: string;
   token_type: string;
@@ -172,77 +181,34 @@ interface OrcidTokenResponse {
   orcid: string;
 }
 
-async function storeOrcidForHandle(handle: string, orcidId: string): Promise<void> {
-  const input: PutCommandInput = {
-    TableName: process.env.VERIFICATION_TABLE,
-    Item: {
-      handle,
-      orcidId,
-      timestamp: new Date().toISOString()
-    }
-  };
-  await docClient.send(new PutCommand(input));
+// API Gateway passes headers through with the caller's casing
+function getHeader(event: APIGatewayProxyEvent, name: string): string | undefined {
+  const lower = name.toLowerCase();
+  const entry = Object.entries(event.headers || {}).find(([key]) => key.toLowerCase() === lower);
+  return entry?.[1] || undefined;
 }
 
-async function getOrcidForHandle(handle: string): Promise<string | undefined> {
-  const result = await docClient.send(new QueryCommand({
-    TableName: process.env.VERIFICATION_TABLE,
-    IndexName: 'BlueskyHandleIndex',
-    KeyConditionExpression: 'blueskyHandle = :handle',
-    ExpressionAttributeValues: {
-      ':handle': handle
-    }
+// Bluesky handle (domain name) or a did:plc / did:web identifier
+const HANDLE_OR_DID = /^(did:[a-z]+:[a-zA-Z0-9._:%-]+|([a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)$/;
+
+type LabelAction = 'add' | 'update' | 'delete';
+
+async function invokeLabeler(action: LabelAction, did: string, labels: LabelInputs): Promise<{ statusCode: number; body: string }> {
+  const lambda = new LambdaClient({});
+  const response = await lambda.send(new InvokeCommand({
+    FunctionName: process.env.LABEL_LAMBDA_FUNCTION_NAME || 'bsky-scientific-verifier-label-handler',
+    Payload: Buffer.from(JSON.stringify({ action, did, labels }))
   }));
-  return result.Items?.[0]?.orcidId;
-}
 
-interface OrcidName {
-  'given-names': { value: string };
-  'family-name': { value: string };
-}
+  if (response.FunctionError || !response.Payload) {
+    console.error('Label Lambda failed:', response.FunctionError);
+    return { statusCode: 502, body: JSON.stringify({ error: 'Labeler failed' }) };
+  }
 
-interface OrcidProfile {
-  name: OrcidName;
-}
-
-interface OrcidEmployment {
-  employment: Array<{
-    organization: {
-      name: { value: string };
-    };
-  }>;
-}
-
-interface OrcidWorks {
-  num_publications: number;
-  publicationYears: number[];
-  publicationTypes: string[];
-  dois: string[];
-  publicationTitles: string[];
-  publicationJournals: string[];
-}
-
-interface VerificationData {
-  handle: string;
-  did: string;
-  orcidId: string;
-  status: 'pending' | 'verified' | 'failed';
-  verifiedAt?: string;
-  error?: string;
-  accessJwt?: string;
-  refreshJwt?: string;
-}
-
-interface LabelRequest {
-  handle: string;
-  did: string;
-  action: 'add' | 'update' | 'delete';
-  labels: {
-    orcidId: string;
-    numPublications: number;
-    firstPubYear?: number;
-    lastPubYear?: number;
-    institutions?: string[];
+  const result = JSON.parse(Buffer.from(response.Payload).toString());
+  return {
+    statusCode: result.statusCode || 200,
+    body: typeof result.body === 'string' ? result.body : JSON.stringify(result.body ?? {})
   };
 }
 
@@ -379,14 +345,25 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
       };
     }
     
-    if (path === '/oauth/authorize') {
-      // Handle authorization request
-      let state = generateRandomString(32);
+    const json = (statusCode: number, body: unknown): APIGatewayProxyResult => ({
+      statusCode,
+      headers: {
+        'Content-Type': 'application/json',
+        ...getCorsHeaders(event.headers.origin)
+      },
+      body: JSON.stringify(body)
+    });
 
+    if (path === '/oauth/authorize') {
       const provider = queryStringParameters?.provider || ORCID_PROVIDER;
       console.log('Using provider:', provider);
       
       if (provider === ORCID_PROVIDER) {
+        // State is single-use and checked in the ORCID callback; the frontend also pins it
+        // to the browser in a cookie so a callback can't be replayed from another browser
+        const state = newSecret();
+        await saveOrcidState(state);
+
         // Construct ORCID authorization URL
         const authUrl = new URL(process.env.OAUTH_AUTH_URL || 'https://orcid.org/oauth/authorize');
         authUrl.searchParams.append('client_id', CLIENT_ID);
@@ -394,147 +371,67 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
         authUrl.searchParams.append('scope', 'openid');
         authUrl.searchParams.append('redirect_uri', `${PUBLIC_URL}/api/orcid/callback`);
         authUrl.searchParams.append('state', state);
-        authUrl.searchParams.append('provider', 'orcid');
         
-        return {
-          statusCode: 200,
-          headers: {
-            'Content-Type': 'application/json',
-            ...getCorsHeaders(event.headers.origin)
-          },
-          body: JSON.stringify({
-            authUrl: authUrl.toString()
-          })
-        };
+        return json(200, { authUrl: authUrl.toString(), state });
       } else if (provider === ATP_PROVIDER) {
-        const handle = queryStringParameters?.handle;
-        if (!handle) {
-          return {
-            statusCode: 400,
-            headers: {
-              'Content-Type': 'application/json',
-              ...getCorsHeaders(event.headers.origin)
-            },
-            body: JSON.stringify({ error: 'Handle is required for Bluesky authorization' })
-          };
+        // Only the handle and the verification id from the ORCID callback are accepted here;
+        // everything about the scientist comes from the stored ORCID record
+        const handle = queryStringParameters?.handle?.trim().replace(/^@/, '').toLowerCase();
+        if (!handle || !HANDLE_OR_DID.test(handle)) {
+          return json(400, { error: 'A valid Bluesky handle is required' });
         }
 
-        // Store ORCID ID for the handle and modify state before authorization
-        if (queryStringParameters?.orcidId && queryStringParameters?.handle) {
-          // Normalize the handle to ensure it's in the correct format
-          const normalizedHandle = queryStringParameters.handle.replace(/,/g, '.');
-          
-          console.log('Storing ORCID ID for handle:', {
-            handle: normalizedHandle,
-            orcidId: queryStringParameters.orcidId
-          });
-          await storeOrcidForHandle(normalizedHandle, queryStringParameters.orcidId);
-          // Append ORCID ID, handle, and ORCID data to state parameter
-          const orcidData = {
-            name: queryStringParameters.name || '',
-            institutions: queryStringParameters.institutions || [],
-            numPublications: queryStringParameters.numPublications || 0,
-            publicationYears: queryStringParameters.publicationYears || [],
-            publicationTypes: queryStringParameters.publicationTypes || [],
-            publicationTitles: queryStringParameters.publicationTitles || [],
-            publicationJournals: queryStringParameters.publicationJournals || []
-          };
-          state = `${state}|${queryStringParameters.orcidId}|${normalizedHandle}|${orcidData.name}|${JSON.stringify(orcidData.institutions)}|${orcidData.numPublications}|${JSON.stringify(orcidData.publicationYears)}|${JSON.stringify(orcidData.publicationTypes)}|${JSON.stringify(orcidData.publicationTitles)}|${JSON.stringify(orcidData.publicationJournals)}`;
-
-          // Verify OAuth client is properly initialized
-          if (!oauthClient) {
-            await initializeOAuthClient();
-          }
-
-          if (!oauthClient.keyset) {
-            throw new Error('OAuth client keyset not initialized');
-          }
-
-          console.log('Initializing Bluesky authorization for handle:', normalizedHandle);
-          const url = await oauthClient.authorize(normalizedHandle, {
-            state,
-            scope: 'atproto',
-            redirect_uri: `${PUBLIC_URL}/api/atproto/callback`
-          });
-
-          // Add provider parameter to the URL
-          const authUrl = new URL(url);
-          authUrl.searchParams.append('provider', 'atproto');
-          
-          // Store the state in DynamoDB so we can retrieve it later
-          const timestamp = Math.floor(Date.now() / 1000);
-          await docClient.send(new PutCommand({
-            TableName: process.env.OAUTH_STATE_TABLE,
-            Item: {
-              key: state,
-              appState: state,
-              orcidId: queryStringParameters?.orcidId,
-              handle: queryStringParameters?.handle,
-              timestamp,
-              ttl: timestamp + 3600 // Expire in 1 hour
-            }
-          }));
-          
-          return {
-            statusCode: 302,
-            headers: {
-              Location: authUrl.toString(),
-              ...getCorsHeaders(event.headers.origin)
-            },
-            body: ''
-          };
-        } else {
-          return {
-            statusCode: 400,
-            headers: {
-              'Content-Type': 'application/json',
-              ...getCorsHeaders(event.headers.origin)
-            },
-            body: JSON.stringify({ error: 'Invalid provider' })
-          };
+        const verificationId = getHeader(event, 'x-verification-id');
+        const pending = verificationId ? await lookupVerificationId(verificationId) : undefined;
+        if (!pending) {
+          return json(401, { error: 'ORCID verification missing or expired; please sign in with ORCID again' });
         }
+
+        const record = await getVerificationRecord(pending.orcidId);
+        if (record?.verification_status !== 'pending_bluesky') {
+          return json(409, { error: 'This ORCID verification is no longer pending; please sign in with ORCID again' });
+        }
+
+        if (!oauthClient.keyset) {
+          throw new Error('OAuth client keyset not initialized');
+        }
+
+        // The atproto client keeps this app state server-side (OAuth state table) and hands it
+        // back from callback(), so it can't be altered by the browser
+        const appState = JSON.stringify({ vh: pending.idHash, handle });
+        console.log('Initializing Bluesky authorization');
+        const authUrl = await oauthClient.authorize(handle, {
+          state: appState,
+          scope: 'atproto',
+          redirect_uri: `${PUBLIC_URL}/api/atproto/callback`
+        });
+
+        return json(200, { authUrl: authUrl.toString() });
       } else {
-        return {
-          statusCode: 400,
-          headers: {
-            'Content-Type': 'application/json',
-            ...getCorsHeaders(event.headers.origin)
-          },
-          body: JSON.stringify({ error: 'Invalid provider' })
-        };
+        return json(400, { error: 'Invalid provider' });
       }
     } else if (path === '/oauth/callback') {
       // Handle callback
-      const { code, state, provider = ORCID_PROVIDER, orcidId } = queryStringParameters || {};
+      const { code, state, provider = ORCID_PROVIDER } = queryStringParameters || {};
       console.log('Callback provider:', provider);
       
       if (!code || !state) {
-        console.error('Missing required parameters:', { code, state });
-        return {
-          statusCode: 400,
-          headers: {
-            'Content-Type': 'application/json',
-            ...getCorsHeaders(event.headers.origin)
-          },
-          body: JSON.stringify({ error: 'Missing required parameters' })
-        };
+        console.error('Missing required callback parameters');
+        return json(400, { error: 'Missing required parameters' });
       }
 
       if (provider === ORCID_PROVIDER) {
+        if (!(await consumeOrcidState(state))) {
+          return json(400, { error: 'Invalid or expired ORCID login state; please try again' });
+        }
+
         // Exchange authorization code for access token
         const tokenUrl = process.env.OAUTH_TOKEN_URL || 'https://orcid.org/oauth/token';
         const orcidClientId = process.env.CLIENT_ID;
         const orcidClientSecret = process.env.CLIENT_SECRET;
         
         if (!orcidClientId || !orcidClientSecret) {
-          return {
-            statusCode: 500,
-            headers: {
-              'Content-Type': 'application/json',
-              ...getCorsHeaders(event.headers.origin)
-            },
-            body: JSON.stringify({ error: 'ORCID client credentials not configured' })
-          };
+          return json(500, { error: 'ORCID client credentials not configured' });
         }
 
         const authHeader = Buffer.from(`${orcidClientId}:${orcidClientSecret}`).toString('base64');
@@ -554,42 +451,21 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
 
         if (!tokenResponse.ok) {
           console.error('Token exchange failed:', await tokenResponse.text());
-          return {
-            statusCode: 400,
-            headers: {
-              'Content-Type': 'application/json',
-              ...getCorsHeaders(event.headers.origin)
-            },
-            body: JSON.stringify({ error: 'Failed to exchange authorization code for token' })
-          };
+          return json(400, { error: 'Failed to exchange authorization code for token' });
         }
 
         const tokenData = await tokenResponse.json() as OrcidTokenResponse;
-        const accessToken = tokenData.access_token;
+        // The ORCID iD comes from ORCID's token response, never from the client
         const orcidId = tokenData.orcid;
 
-        if (!accessToken || !orcidId) {
-          return {
-            statusCode: 400,
-            headers: {
-              'Content-Type': 'application/json',
-              ...getCorsHeaders(event.headers.origin)
-            },
-            body: JSON.stringify({ error: 'No access token or ORCID ID in response' })
-          };
+        if (!tokenData.access_token || !orcidId) {
+          return json(400, { error: 'No access token or ORCID ID in response' });
         }
 
         // Get ORCID profile and related data
         const profile = await getOrcidProfile(orcidId);
         if (!profile) {
-          return {
-            statusCode: 400,
-            headers: {
-              'Content-Type': 'application/json',
-              ...getCorsHeaders(event.headers.origin)
-            },
-            body: JSON.stringify({ error: 'Failed to get ORCID profile' })
-          };
+          return json(400, { error: 'Failed to get ORCID profile' });
         }
 
         const name = extractNameFromProfile(profile);
@@ -598,421 +474,176 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
         const pubmedSearch = await searchPubmedByOrcid(orcidId);
         const pubmedArticles = pubmedSearch ? await fetchPubmedMetadata(pubmedSearch.esearchresult.idlist) : [];
 
-        // Store initial verification data
+        // Keep track of an account that already carries labels for this ORCID iD, so that
+        // re-verifying with a different Bluesky account moves the labels instead of copying them
+        const existing = await getVerificationRecord(orcidId);
+
+        // Store the server-fetched record; this replaces any earlier record for the iD, which
+        // also revokes its label token. ORCID tokens aren't needed after this and aren't stored.
         await storeVerificationData(
           orcidId,
-          '', // Bluesky handle will be added later
-          '', // Bluesky DID will be added later
+          '', // Bluesky handle is bound in the Bluesky callback
+          '', // Bluesky DID is bound in the Bluesky callback
           {
             name,
             institutions,
             works,
             pubmed_articles: pubmedArticles,
-            orcid_access_token: accessToken,
-            orcid_refresh_token: tokenData.refresh_token,
-            orcid_token_expires_in: tokenData.expires_in,
-            verification_status: 'pending_bluesky' // Add status to track verification progress
+            // orcid-utils' client rejects undefined attributes, so only set this when present
+            ...(existing?.labeledDid ? { labeledDid: existing.labeledDid } : {}),
+            verification_status: 'pending_bluesky'
           }
         );
 
-        // Return the ORCID data to the frontend
-        return {
-          statusCode: 200,
-          headers: {
-            'Content-Type': 'application/json',
-            ...getCorsHeaders(event.headers.origin)
-          },
-          body: JSON.stringify({ 
-            orcidId,
-            name,
-            institutions: institutions || [],
-            numPublications: works?.num_publications || 0,
-            publicationYears: works?.publicationYears || [],
-            publicationTypes: works?.publicationTypes || [],
-            publicationTitles: works?.publicationTitles || [],
-            publicationJournals: works?.publicationJournals || [],
-            status: 'pending_bluesky'
-          })
-        };
+        const verificationId = await createVerificationId(orcidId);
+
+        return json(200, { verificationId, status: 'pending_bluesky' });
       } else if (provider === ATP_PROVIDER) {
-        if (!queryStringParameters) {
-          return {
-            statusCode: 400,
-            headers: {
-              'Content-Type': 'application/json',
-              ...getCorsHeaders(event.headers.origin)
-            },
-            body: JSON.stringify({ error: 'Missing query parameters' })
-          };
-        }
-
-        const iss = queryStringParameters.iss;
+        const iss = queryStringParameters?.iss;
         if (!iss) {
-          return {
-            statusCode: 400,
-            headers: {
-              'Content-Type': 'application/json',
-              ...getCorsHeaders(event.headers.origin)
-            },
-            body: JSON.stringify({ error: 'Missing iss parameter' })
-          };
+          return json(400, { error: 'Missing iss parameter' });
         }
 
-        const provider = queryStringParameters.iss;
-        if (!provider) {
-          return {
-            statusCode: 400,
-            headers: getCorsHeaders(event.headers.origin),
-            body: JSON.stringify({ error: 'Missing provider parameter' })
-          };
+        if (!oauthClient.keyset) {
+          throw new Error('OAuth client keyset not initialized');
         }
 
-        if (provider === 'https://orcid.org') {
-          const code = queryStringParameters?.code;
-          if (!code) {
-            return {
-              statusCode: 400,
-              headers: getCorsHeaders(event.headers.origin),
-              body: JSON.stringify({ error: 'Missing code parameter' })
-            };
-          }
+        // Verifies the code against the stored PKCE/DPoP state and checks that the token's
+        // subject is the DID the handle resolved to and that iss is that DID's auth server
+        const { session, state: appStateRaw } = await oauthClient.callback(new URLSearchParams({ code, state, iss }));
+        const did = session.did;
 
+        try {
+          let appState: { vh?: string; handle?: string } = {};
           try {
-            // Verify OAuth client is properly initialized
-            if (!oauthClient) {
-              await initializeOAuthClient();
-            }
-
-            if (!oauthClient.keyset) {
-              throw new Error('OAuth client keyset not initialized');
-            }
-
-            // Get the state from DynamoDB
-            const stateResult = await docClient.send(new GetCommand({
-              TableName: process.env.OAUTH_STATE_TABLE,
-              Key: { key: queryStringParameters?.state }
-            }));
-
-            if (!stateResult.Item?.appState) {
-              throw new Error('No appState found for state');
-            }
-
-            // Process the callback
-            const callbackResult = await oauthClient.callback(new URLSearchParams({ 
-              code,
-              state: queryStringParameters?.state || '',
-              iss: queryStringParameters?.iss || 'https://orcid.org'
-            }));
-
-            if (!callbackResult || !callbackResult.session) {
-              throw new Error('Failed to create session');
-            }
-
-            // Extract session data
-            const oauthSession = callbackResult.session as ExtendedOAuthSession;
-            const orcidId = oauthSession.sub;
-            
-            if (!orcidId) {
-              throw new Error('Missing ORCID ID in session');
-            }
-
-            // Get the token set
-            const tokenSet = await oauthSession.getTokenSet();
-
-            // Fetch ORCID profile data
-            const profileResponse = await fetch('https://pub.orcid.org/v3.0/' + orcidId, {
-              headers: {
-                'Accept': 'application/json',
-                'Authorization': `Bearer ${tokenSet.access_token}`
-              }
-            });
-
-            if (!profileResponse.ok) {
-              throw new Error('Failed to fetch ORCID profile');
-            }
-
-            const profileData = await profileResponse.json();
-            
-            // Extract name
-            const name = profileData.person?.name?.['given-names']?.value + ' ' + 
-                        profileData.person?.name?.['family-name']?.value;
-
-            // Extract institutions
-            const institutions = profileData.activities?.affiliations?.['affiliation-group']?.map(
-              (group: any) => group.affiliations?.[0]?.affiliation?.['organization']?.name
-            ).filter(Boolean) || [];
-
-            // Extract publications
-            const works = profileData.activities?.works?.['work-group'] || [];
-            const publications = works.map((work: any) => {
-              const workData = work.work?.[0];
-              return {
-                title: workData?.title?.['title']?.value,
-                type: workData?.type,
-                year: workData?.['publication-date']?.['year']?.value,
-                journal: workData?.['journal-title']?.value
-              };
-            }).filter(Boolean);
-
-            // Process publication data
-            const publicationYears = publications
-              .map((p: { year?: number }) => p.year)
-              .filter(Boolean)
-              .map(Number);
-            
-            const publicationTypes = [...new Set(publications
-              .map((p: { type?: string }) => p.type)
-              .filter(Boolean))];
-            
-            const publicationTitles = publications
-              .map((p: { title?: string }) => p.title)
-              .filter(Boolean);
-            
-            const publicationJournals = [...new Set(publications
-              .map((p: { journal?: string }) => p.journal)
-              .filter(Boolean))];
-
-            // Store verification data in DynamoDB
-            const verificationData = {
-              orcidId,
-              name,
-              institutions,
-              numPublications: publications.length,
-              publicationYears,
-              publicationTypes,
-              publicationTitles,
-              publicationJournals,
-              status: 'pending_bluesky',
-              verifiedAt: new Date().toISOString(),
-              session: {
-                accessJwt: tokenSet.access_token,
-                refreshJwt: tokenSet.refresh_token,
-                handle: oauthSession.handle,
-                did: oauthSession.sub,
-                service: oauthSession.service
-              }
-            };
-
-            await docClient.send(new PutCommand({
-              TableName: process.env.VERIFICATION_TABLE,
-              Item: verificationData
-            }));
-
-            // Return success response with ORCID data
-            return {
-              statusCode: 200,
-              headers: {
-                'Content-Type': 'application/json',
-                ...getCorsHeaders(event.headers.origin)
-              },
-              body: JSON.stringify({ 
-                success: true,
-                orcidId,
-                name,
-                institutions,
-                numPublications: publications.length,
-                publicationYears,
-                publicationTypes,
-                publicationTitles,
-                publicationJournals,
-                handle: oauthSession.handle,
-                did: oauthSession.sub,
-                status: 'verified'
-              })
-            };
-          } catch (error) {
-            console.error('Error in ORCID callback:', error);
-            return {
-              statusCode: 500,
-              headers: getCorsHeaders(event.headers.origin),
-              body: JSON.stringify({ error: 'Failed to process ORCID callback' })
-            };
-          }
-        } else if (provider === 'https://bsky.social') {
-          const code = queryStringParameters?.code;
-          if (!code) {
-            return {
-              statusCode: 400,
-              headers: getCorsHeaders(event.headers.origin),
-              body: JSON.stringify({ error: 'Missing code parameter' })
-            };
+            appState = JSON.parse(appStateRaw || '{}');
+          } catch {
+            // Fall through to the check below
           }
 
+          // The browser finishing the Bluesky login must be the one that did the ORCID login
+          const verificationId = getHeader(event, 'x-verification-id');
+          if (!appState.vh || !verificationId || !hashesEqual(sha256(verificationId), appState.vh)) {
+            return json(403, { error: 'Bluesky login does not match this browser\'s ORCID verification' });
+          }
+
+          const orcidId = await consumeVerificationIdHash(appState.vh);
+          if (!orcidId) {
+            return json(401, { error: 'ORCID verification expired; please sign in with ORCID again' });
+          }
+
+          const { labelToken, labelTokenHash, labelTokenExpiresAt } = newLabelToken(orcidId);
+
+          let record: Record<string, any> | undefined;
           try {
-            // Get the ORCID ID from DynamoDB using the state
-            const stateResult = await docClient.send(new GetCommand({
-              TableName: process.env.OAUTH_STATE_TABLE,
-              Key: { key: queryStringParameters?.state }
-            }));
-            
-            // Extract ORCID ID and handle from appState
-            const appState = stateResult.Item?.appState;
-            if (!appState) {
-              console.error('No appState found for state; found item:', !!stateResult.Item);
-              throw new Error('No appState found for state');
-            }
-
-            const stateParts = appState.split('|');
-            const extractedOrcidId = stateParts[1];
-            const extractedHandle = stateParts[2];
-            const orcidData = {
-              name: stateParts[3] || '',
-              institutions: stateParts[4] ? JSON.parse(decodeURIComponent(stateParts[4])) : [],
-              numPublications: parseInt(stateParts[5] || '0'),
-              publicationYears: stateParts[6] ? JSON.parse(decodeURIComponent(stateParts[6])) : [],
-              publicationTypes: stateParts[7] ? JSON.parse(decodeURIComponent(stateParts[7])) : [],
-              publicationTitles: stateParts[8] ? JSON.parse(decodeURIComponent(stateParts[8])) : [],
-              publicationJournals: stateParts[9] ? JSON.parse(decodeURIComponent(stateParts[9])) : []
-            };
-            
-            if (!extractedOrcidId || !extractedHandle) {
-              console.error('No ORCID ID or handle found in appState');
-              throw new Error('No ORCID ID or handle found in appState');
-            }
-            
-            console.log('Found ORCID data for handle:', extractedHandle);
-            
-            // Verify OAuth client is properly initialized
-            if (!oauthClient) {
-              await initializeOAuthClient();
-            }
-
-            if (!oauthClient.keyset) {
-              throw new Error('OAuth client keyset not initialized');
-            }
-
-            console.log('Initializing Bluesky callback for handle:', extractedHandle);
-            const callbackResult = await oauthClient.callback(new URLSearchParams({ 
-              code,
-              state: queryStringParameters?.state || '',
-              iss: queryStringParameters?.iss || 'https://bsky.social'
-            }));
-
-            if (!callbackResult || !callbackResult.session) {
-              console.error('Failed to create session:', callbackResult);
-              throw new Error('Failed to create session');
-            }
-
-            // Extract session data
-            const oauthSession = callbackResult.session as ExtendedOAuthSession;
-            const did = oauthSession.sub;
-            
-            if (!did) {
-              console.error('Missing DID in OAuth session');
-              throw new Error('Missing required session data');
-            }
-
-            // Get the token set
-            const tokenSet = await oauthSession.getTokenSet();
-            
-            console.log('Successfully processed callback:', {
-              handle: extractedHandle,
-              did,
-              session: '***'
-            });
-
-            // Store verification data in DynamoDB
-            const verificationData = {
-              orcidId: extractedOrcidId,
-              handle: extractedHandle,
-              did,
-              name: orcidData.name,
-              institutions: orcidData.institutions,
-              numPublications: orcidData.numPublications,
-              publicationYears: orcidData.publicationYears,
-              publicationTypes: orcidData.publicationTypes,
-              publicationTitles: orcidData.publicationTitles,
-              publicationJournals: orcidData.publicationJournals,
-              status: 'verified',
-              verifiedAt: new Date().toISOString(),
-              session: {
-                accessJwt: tokenSet.access_token,
-                refreshJwt: tokenSet.refresh_token,
-                handle: oauthSession.handle,
-                did: oauthSession.sub,
-                service: oauthSession.service
-              }
-            };
-
-            await docClient.send(new PutCommand({
+            const updated = await docClient.send(new UpdateCommand({
               TableName: process.env.VERIFICATION_TABLE,
-              Item: verificationData
-            }));
-
-            // Return success response with ORCID data
-            return {
-              statusCode: 200,
-              headers: {
-                'Content-Type': 'application/json',
-                ...getCorsHeaders(event.headers.origin)
+              Key: { orcidId },
+              UpdateExpression: 'SET blueskyDid = :did, blueskyHandle = :handle, verification_status = :verified, ' +
+                'verifiedAt = :now, labelTokenHash = :tokenHash, labelTokenExpiresAt = :tokenExpiresAt REMOVE #session',
+              ConditionExpression: 'verification_status = :pending',
+              ExpressionAttributeNames: { '#session': 'session' },
+              ExpressionAttributeValues: {
+                ':did': did,
+                ':handle': appState.handle || did,
+                ':verified': 'verified',
+                ':pending': 'pending_bluesky',
+                ':now': new Date().toISOString(),
+                ':tokenHash': labelTokenHash,
+                ':tokenExpiresAt': labelTokenExpiresAt
               },
-              body: JSON.stringify({ 
-                success: true,
-                orcidId: extractedOrcidId,
-                name: orcidData.name,
-                institutions: orcidData.institutions,
-                numPublications: orcidData.numPublications,
-                publicationYears: orcidData.publicationYears,
-                publicationTypes: orcidData.publicationTypes,
-                publicationTitles: orcidData.publicationTitles,
-                publicationJournals: orcidData.publicationJournals,
-                handle: extractedHandle,
-                did,
-                status: 'verified'
-              })
-            };
-          } catch (error) {
-            console.error('Error in Bluesky callback:', error);
-            return {
-              statusCode: 500,
-              headers: getCorsHeaders(event.headers.origin),
-              body: JSON.stringify({ error: 'Failed to process Bluesky callback' })
-            };
+              ReturnValues: 'ALL_NEW'
+            }));
+            record = updated.Attributes;
+          } catch (error: any) {
+            if (error?.name === 'ConditionalCheckFailedException') {
+              return json(409, { error: 'This ORCID verification is no longer pending; please sign in with ORCID again' });
+            }
+            throw error;
           }
-        } else {
-          return {
-            statusCode: 400,
-            headers: {
-              'Content-Type': 'application/json',
-              ...getCorsHeaders(event.headers.origin)
-            },
-            body: JSON.stringify({ error: 'Invalid provider' })
-          };
+
+          // One ORCID iD labels one account: clear labels from a previously bound account
+          if (record?.labeledDid && record.labeledDid !== did) {
+            try {
+              const result = await invokeLabeler('delete', record.labeledDid, computeLabelInputs(record));
+              if (result.statusCode < 300) {
+                await docClient.send(new UpdateCommand({
+                  TableName: process.env.VERIFICATION_TABLE,
+                  Key: { orcidId },
+                  UpdateExpression: 'REMOVE labeledDid'
+                }));
+              } else {
+                console.error('Failed to clear labels from previously bound account:', result.body);
+              }
+            } catch (error) {
+              console.error('Failed to clear labels from previously bound account:', error);
+            }
+          }
+
+          console.log('Bound Bluesky account to ORCID verification');
+          return json(200, { success: true, labelToken, status: 'verified' });
+        } finally {
+          // Logging in only had to prove control of the DID; revoke the tokens and delete
+          // them from the session store rather than keeping them around
+          try {
+            await session.signOut();
+          } catch (error) {
+            console.error('Failed to revoke Bluesky session:', error);
+          }
         }
       } else {
-        return {
-          statusCode: 400,
-          headers: {
-            'Content-Type': 'application/json',
-            ...getCorsHeaders(event.headers.origin)
-          },
-          body: JSON.stringify({ error: 'Invalid provider' })
-        };
+        return json(400, { error: 'Invalid provider' });
       }
+    } else if (path === '/verification') {
+      // Read-only view of the stored record for the frontend, authorized by the same secrets
+      const labelToken = getHeader(event, 'x-label-token');
+      if (labelToken) {
+        const record = await verifyLabelToken(labelToken);
+        return record
+          ? json(200, publicSummary(record, true))
+          : json(401, { error: 'Verification expired or revoked; please verify again' });
+      }
+
+      const verificationId = getHeader(event, 'x-verification-id');
+      const pending = verificationId ? await lookupVerificationId(verificationId) : undefined;
+      const record = pending ? await getVerificationRecord(pending.orcidId) : undefined;
+      return record?.verification_status === 'pending_bluesky'
+        ? json(200, publicSummary(record, false))
+        : json(401, { error: 'ORCID verification missing or expired; please sign in with ORCID again' });
     } else if (path === '/labels') {
-      if (!event.body) {
-        return {
-          statusCode: 400,
-          headers: getCorsHeaders(event.headers.origin),
-          body: JSON.stringify({ error: 'Missing request body' })
-        };
+      // Caller must hold the label token issued by the Bluesky callback, which proves they
+      // logged in as both the ORCID iD and the DID. Labels are computed from the stored
+      // record; anything else in the request body is ignored.
+      const labelToken = getHeader(event, 'x-label-token');
+      const record = labelToken ? await verifyLabelToken(labelToken) : undefined;
+      if (!record) {
+        return json(401, { error: 'Verification expired or revoked; please verify again' });
       }
 
-      // Forward the request to the Python Lambda function
-      const lambda = new LambdaClient({});
-      const response = await lambda.send(new InvokeCommand({
-        FunctionName: process.env.LABEL_LAMBDA_FUNCTION_NAME || 'bsky-scientific-verifier-label-handler',
-        Payload: Buffer.from(event.body)
-      }));
-
-      if (!response.Payload) {
-        throw new Error('No response from label Lambda function');
+      let action: unknown;
+      try {
+        action = JSON.parse(event.body || '{}').action;
+      } catch {
+        return json(400, { error: 'Invalid request body' });
+      }
+      if (action !== 'add' && action !== 'update' && action !== 'delete') {
+        return json(400, { error: 'action must be add, update, or delete' });
       }
 
-      const result = JSON.parse(Buffer.from(response.Payload).toString());
-      
+      const result = await invokeLabeler(action, record.blueskyDid, computeLabelInputs(record));
+
+      if (result.statusCode < 300) {
+        await docClient.send(new UpdateCommand({
+          TableName: process.env.VERIFICATION_TABLE,
+          Key: { orcidId: record.orcidId },
+          ...(action === 'delete'
+            ? { UpdateExpression: 'REMOVE labeledDid' }
+            : { UpdateExpression: 'SET labeledDid = :did', ExpressionAttributeValues: { ':did': record.blueskyDid } })
+        }));
+      }
+
       return {
-        statusCode: result.statusCode || 200,
+        statusCode: result.statusCode,
         headers: {
           ...getCorsHeaders(event.headers.origin),
           'Content-Type': 'application/json'
@@ -1060,12 +691,3 @@ export const handler = async (event: APIGatewayProxyEvent): Promise<APIGatewayPr
     };
   }
 };
-
-function generateRandomString(length: number): string {
-  const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  let result = '';
-  for (let i = 0; i < length; i++) {
-    result += characters.charAt(Math.floor(Math.random() * characters.length));
-  }
-  return result;
-} 

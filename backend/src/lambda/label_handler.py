@@ -79,25 +79,27 @@ def handler(event, context):
         
         print(f"Parsed request: action={action}, did={did}")
         
-        # Only initialize client if we have labels to apply
-        client, models, RepoRef = None, None, None
-        labeler_client = None
+        # Only invoked by the OAuth Lambda (IAM), which has already checked that the caller
+        # controls this DID and computed the label inputs from its stored ORCID record
+        if action not in ['add', 'delete', 'update']:
+            raise ValueError(f"Invalid action: {action}")
+        if not isinstance(did, str) or not did.startswith('did:'):
+            raise ValueError("Invalid did")
+
+        # Initialize the client with retry logic
+        print("Initializing client...")
+        client, models, RepoRef = lazy_import()
         
-        if labels:
-            # Initialize the client with retry logic
-            print("Initializing client...")
-            client, models, RepoRef = lazy_import()
-            
-            print("Logging in...")
-            client.login(os.environ['BSKY_ID'], os.environ['BSKY_PWD'])
-            
-            print(f"Client initialized at {time.time() - start_time}s")
-            
-            # Create labeler client
-            print("Creating labeler client...")
-            labeler_client = client.with_proxy("atproto_labeler", os.environ['LABELER_DID'])
-            
-            print(f"Labeler client created at {time.time() - start_time}s")
+        print("Logging in...")
+        client.login(os.environ['BSKY_ID'], os.environ['BSKY_PWD'])
+        
+        print(f"Client initialized at {time.time() - start_time}s")
+        
+        # Create labeler client
+        print("Creating labeler client...")
+        labeler_client = client.with_proxy("atproto_labeler", os.environ['LABELER_DID'])
+        
+        print(f"Labeler client created at {time.time() - start_time}s")
         
         # Prepare labels
         label_vals = []
@@ -112,9 +114,6 @@ def handler(event, context):
         
         print(f"Labels prepared: {label_vals} at {time.time() - start_time}s")
 
-        if action not in ['add', 'delete', 'update']:
-            raise ValueError(f"Invalid action: {action}")
-        
         emit_events = []
 
         if action == 'delete' or action == 'update':
@@ -142,21 +141,27 @@ def handler(event, context):
         print(f"Data prepared at {time.time() - start_time}s")
         
         # Apply the labels
-        if label_vals and labeler_client:
-            try:
-                print("Sending label application request...")
-                # print("Request data:", json.dumps(data, indent=2))  # Add debug logging
-                for emit_event in emit_events:
-                    result = labeler_client.tools.ozone.moderation.emit_event(emit_event)
-                    print(f"Label application completed at {time.time() - start_time}s")
-                    print("Label application result:", result)
-            except Exception as e:
-                print(f"Error applying labels at {time.time() - start_time}s:", str(e))
-                print(f"Error type: {type(e)}")
-                import traceback
-                print(f"Traceback: {traceback.format_exc()}")
-                # Continue execution even if label application fails
-                result = None
+        try:
+            print("Sending label application request...")
+            for emit_event in emit_events:
+                result = labeler_client.tools.ozone.moderation.emit_event(emit_event)
+                print(f"Label application completed at {time.time() - start_time}s")
+                print("Label application result:", result)
+        except Exception as e:
+            print(f"Error applying labels at {time.time() - start_time}s:", str(e))
+            print(f"Error type: {type(e)}")
+            import traceback
+            print(f"Traceback: {traceback.format_exc()}")
+            # Report failure so the caller doesn't record labels that were never emitted
+            return {
+                'statusCode': 502,
+                'headers': {
+                    'Content-Type': 'application/json',
+                    'Access-Control-Allow-Origin': '*',
+                    'Access-Control-Allow-Credentials': True
+                },
+                'body': json.dumps({'error': 'Labeler could not emit labels'})
+            }
 
         total_time = time.time() - start_time
         print(f"Total execution time: {total_time}s")

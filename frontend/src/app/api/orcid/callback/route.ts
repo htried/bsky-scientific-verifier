@@ -1,4 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
+import {
+  backendUrl,
+  readBackendError,
+  setSecretCookie,
+  clearSecretCookie,
+  ORCID_STATE_COOKIE,
+  VERIFICATION_COOKIE
+} from '@/lib/server-api';
+
+// Every response carries per-request secrets; never prerender or cache it
+export const dynamic = 'force-dynamic';
+
+function errorRedirect(request: NextRequest, message: string) {
+  const res = NextResponse.redirect(new URL(`/?error=${encodeURIComponent(message)}`, request.url));
+  clearSecretCookie(res, ORCID_STATE_COOKIE);
+  return res;
+}
 
 export async function GET(request: NextRequest) {
   try {
@@ -8,52 +25,41 @@ export async function GET(request: NextRequest) {
     const error = searchParams.get('error');
 
     if (error) {
-      return NextResponse.redirect(new URL(`/?error=${encodeURIComponent(error)}`, request.url));
+      return errorRedirect(request, error);
     }
 
     if (!code || !state) {
-      return NextResponse.redirect(new URL('/?error=Missing required parameters', request.url));
+      return errorRedirect(request, 'Missing required parameters');
     }
 
-    // Forward the callback to our backend
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL;
-    if (!apiUrl) {
-      throw new Error('API URL not configured');
+    if (state !== request.cookies.get(ORCID_STATE_COOKIE)?.value) {
+      return errorRedirect(request, 'ORCID login was not started from this browser; please try again');
     }
 
-    const response = await fetch(`${apiUrl}/oauth/callback?code=${code}&state=${state}&provider=orcid`, {
+    const params = new URLSearchParams({ code, state, provider: 'orcid' });
+    const response = await fetch(`${backendUrl()}/oauth/callback?${params}`, {
       method: 'GET',
-      headers: {
-        'Accept': 'application/json',
-        'Content-Type': 'application/json'
-      }
+      headers: { 'Accept': 'application/json' },
+      cache: 'no-store'
     });
 
     if (!response.ok) {
-      const errorData = await response.json();
-      return NextResponse.redirect(new URL(`/?error=${encodeURIComponent(errorData.error || 'Failed to handle ORCID callback')}`, request.url));
+      return errorRedirect(request, await readBackendError(response, 'Failed to handle ORCID callback'));
     }
 
-    const orcidData = await response.json();
-    
-    // Ensure institutions is an array
-    const institutions = Array.isArray(orcidData.institutions) ? orcidData.institutions : [];
-    
-    // Redirect to the frontend with the ORCID data
-    const redirectUrl = new URL('/verify', process.env.NEXT_PUBLIC_APP_URL);
-    redirectUrl.searchParams.set('orcidId', orcidData.orcidId);
-    redirectUrl.searchParams.set('name', orcidData.name);
-    redirectUrl.searchParams.set('institutions', JSON.stringify(institutions));
-    redirectUrl.searchParams.set('numPublications', orcidData.numPublications.toString());
-    redirectUrl.searchParams.set('status', orcidData.status);
-    redirectUrl.searchParams.set('publicationYears', JSON.stringify(orcidData.publicationYears || []));
-    redirectUrl.searchParams.set('publicationTypes', JSON.stringify(orcidData.publicationTypes || []));
-    redirectUrl.searchParams.set('publicationTitles', JSON.stringify(orcidData.publicationTitles || []));
-    redirectUrl.searchParams.set('publicationJournals', JSON.stringify(orcidData.publicationJournals || []));
+    const { verificationId } = await response.json();
+    if (!verificationId) {
+      return errorRedirect(request, 'Missing verification id in response');
+    }
 
-    return NextResponse.redirect(redirectUrl);
+    // The verify page loads the ORCID record from the backend with this id, so nothing
+    // about the scientist travels through the URL
+    const res = NextResponse.redirect(new URL('/verify', request.url));
+    clearSecretCookie(res, ORCID_STATE_COOKIE);
+    setSecretCookie(res, VERIFICATION_COOKIE, verificationId);
+    return res;
   } catch (error) {
     console.error('Error handling ORCID callback:', error);
-    return NextResponse.redirect(new URL(`/?error=${encodeURIComponent(error instanceof Error ? error.message : 'Failed to handle ORCID callback')}`, request.url));
+    return errorRedirect(request, error instanceof Error ? error.message : 'Failed to handle ORCID callback');
   }
-} 
+}

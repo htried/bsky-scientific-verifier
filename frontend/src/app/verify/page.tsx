@@ -17,74 +17,58 @@ interface VerificationData {
 }
 
 export default function VerifyPage() {
-  const [verificationData, setVerificationData] = useState<VerificationData>({
-    orcidId: '',
-    name: '',
-    institutions: [],
-    numPublications: 0,
-    status: ''
-  });
+  const [verificationData, setVerificationData] = useState<VerificationData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [handle, setHandle] = useState<string>('');
   const [isValidHandle, setIsValidHandle] = useState<boolean>(false);
+  const [isRedirecting, setIsRedirecting] = useState<boolean>(false);
   const router = useRouter();
 
+  // Load the ORCID record the backend stored at login (identified by an httpOnly cookie)
   useEffect(() => {
-    const searchParams = new URLSearchParams(window.location.search);
-    
-    const orcidId = searchParams.get('orcidId');
-    const name = searchParams.get('name');
-    const institutionsParam = searchParams.get('institutions');
-    const numPublications = searchParams.get('numPublications');
-    const status = searchParams.get('status');
-    const publicationYearsParam = searchParams.get('publicationYears');
-    const publicationTypesParam = searchParams.get('publicationTypes');
-    const publicationTitlesParam = searchParams.get('publicationTitles');
-    const publicationJournalsParam = searchParams.get('publicationJournals');
-
-    if (!orcidId || !name || !numPublications || !status) {
-      setError('Missing required verification data');
-      return;
-    }
-
-    const institutions = institutionsParam ? JSON.parse(institutionsParam) : [];
-    const publicationYears = publicationYearsParam ? JSON.parse(publicationYearsParam) : [];
-    const publicationTypes = publicationTypesParam ? JSON.parse(publicationTypesParam) : [];
-    const publicationTitles = publicationTitlesParam ? JSON.parse(publicationTitlesParam) : [];
-    const publicationJournals = publicationJournalsParam ? JSON.parse(publicationJournalsParam) : [];
-
-    setVerificationData({
-      orcidId,
-      name,
-      institutions,
-      numPublications: parseInt(numPublications),
-      status,
-      publicationYears,
-      publicationTypes,
-      publicationTitles,
-      publicationJournals
-    });
+    const loadVerification = async () => {
+      try {
+        const response = await fetch('/api/verification?stage=pending', { cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) {
+          throw new Error(data.error || 'Failed to load ORCID verification');
+        }
+        setVerificationData(data);
+      } catch (error) {
+        setError(error instanceof Error ? error.message : 'Failed to load ORCID verification');
+      }
+    };
+    loadVerification();
   }, []);
 
   useEffect(() => {
-    // Validate handle format
-    setIsValidHandle(handle.endsWith('.bsky.social'));
+    // Validate handle format (a domain name, optionally with a leading @)
+    setIsValidHandle(/^@?([a-zA-Z0-9]([a-zA-Z0-9-]*[a-zA-Z0-9])?\.)+[a-zA-Z]{2,}$/.test(handle.trim()));
   }, [handle]);
 
-  const handleBlueskyAuth = () => {
+  const handleBlueskyAuth = async () => {
     if (!verificationData || !handle) {
       setError('Please enter your Bluesky handle');
       return;
     }
-    
-    const apiUrl = process.env.NEXT_PUBLIC_API_URL;
-    if (!apiUrl) {
-      setError('API URL not configured');
-      return;
-    }
 
-    // Redirect to the Bluesky authorization flow with the state
-    window.location.href = `${apiUrl}/oauth/authorize?provider=atproto&handle=${handle}&orcidId=${verificationData.orcidId}&name=${encodeURIComponent(verificationData.name)}&institutions=${encodeURIComponent(JSON.stringify(verificationData.institutions))}&numPublications=${verificationData.numPublications}&publicationYears=${encodeURIComponent(JSON.stringify(verificationData.publicationYears || []))}&publicationTypes=${encodeURIComponent(JSON.stringify(verificationData.publicationTypes || []))}&publicationTitles=${encodeURIComponent(JSON.stringify(verificationData.publicationTitles || []))}&publicationJournals=${encodeURIComponent(JSON.stringify(verificationData.publicationJournals || []))}`;
+    setIsRedirecting(true);
+    try {
+      // Only the handle is sent; the backend already holds the ORCID record for this browser
+      const response = await fetch('/api/atproto/initiate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ handle: handle.trim() })
+      });
+      const data = await response.json();
+      if (!response.ok || !data.authUrl) {
+        throw new Error(data.error || 'Failed to start Bluesky authorization');
+      }
+      window.location.href = data.authUrl;
+    } catch (error) {
+      setIsRedirecting(false);
+      setError(error instanceof Error ? error.message : 'Failed to start Bluesky authorization');
+    }
   };
 
   if (error) {
@@ -254,9 +238,9 @@ export default function VerifyPage() {
                       <button
                         onClick={handleBlueskyAuth}
                         className="btn btn-primary w-100"
-                        disabled={!isValidHandle}
+                        disabled={!isValidHandle || isRedirecting}
                       >
-                        {isValidHandle ? 'Connect Bluesky Account' : 'Handle must be valid and end with .bsky.social'}
+                        {isValidHandle ? 'Connect Bluesky Account' : 'Enter a valid handle, e.g. your-handle.bsky.social'}
                       </button>
                     </div>
                   </div>
