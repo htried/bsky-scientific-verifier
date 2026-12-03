@@ -34,9 +34,7 @@ export default function RootLayout({
         <link rel="icon" href="/favicon.ico" sizes="any" />
         <link rel="apple-touch-icon" href="/favicon.ico" />
       </head>
-      <body
-        className={`${geistSans.className} ${geistMono.className} antialiased min-h-screen`}
-      >
+      <body className={`${geistSans.className} ${geistMono.variable}`}>
         {children}
       </body>
     </html>
